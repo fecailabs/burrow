@@ -1,0 +1,246 @@
+use crate::calibrate::{Fingerprints, calibrate};
+use crate::cli::Cli;
+use crate::output::Printer;
+use crate::request::{Probe, Ratelimiter, Target, probe};
+use crate::rules::Rules;
+use crate::wordlist;
+use anyhow::{Context, Result, anyhow, bail};
+use futures::stream::{self, StreamExt};
+use reqwest::{Client, Method, redirect::Policy};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+#[derive(Clone)]
+enum Root {
+    Template(String),
+    Append(String),
+}
+
+struct Shared {
+    client: Client,
+    target: Target,
+    rules: Arc<Rules>,
+    printer: Arc<Printer>,
+    ratelimiter: Arc<Ratelimiter>,
+    candidates: Arc<Vec<String>>,
+    threads: usize,
+    recurse: bool,
+    follow: bool,
+    calibrate: bool,
+    quiet: bool,
+}
+
+pub async fn run(cli: &Cli) -> Result<()> {
+    let targets = cli.all_targets();
+    if targets.is_empty() {
+        bail!("provide at least one target URL");
+    }
+
+    let color = !cli.no_color && std::env::var_os("NO_COLOR").is_none();
+    let printer = Arc::new(Printer::new(cli.output.as_deref(), cli.json, color)?);
+    let rules = Arc::new(Rules::from_cli(cli)?);
+
+    let words = wordlist::load(cli.wordlist.as_deref())?;
+    let extensions = wordlist::extensions(&cli.extensions);
+    let candidates = Arc::new(wordlist::candidates(&words, &extensions));
+    if candidates.is_empty() {
+        bail!("wordlist is empty");
+    }
+
+    let shared = Arc::new(Shared {
+        client: build_client(cli)?,
+        target: build_target(cli, rules.needs_body())?,
+        rules,
+        printer: printer.clone(),
+        ratelimiter: Arc::new(Ratelimiter::new(cli.rate)),
+        candidates,
+        threads: cli.threads.max(1),
+        recurse: cli.recurse,
+        follow: cli.follow,
+        calibrate: !cli.no_calibrate,
+        quiet: cli.quiet,
+    });
+
+    let seen = Mutex::new(HashSet::new());
+    for raw in &targets {
+        let root = root_of(raw)?;
+        if !cli.quiet {
+            eprintln!(
+                "[*] fuzzing {} with {} candidates",
+                raw,
+                shared.candidates.len()
+            );
+        }
+        scan_tree(&shared, root, cli.depth, &seen).await;
+    }
+
+    printer.finish()?;
+    if !cli.quiet {
+        eprintln!("[*] done: {} results", printer.found());
+    }
+    Ok(())
+}
+
+async fn scan_tree(
+    shared: &Arc<Shared>,
+    start: Root,
+    max_depth: usize,
+    seen: &Mutex<HashSet<String>>,
+) {
+    let mut level = vec![start];
+    let mut depth = 0usize;
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for root in &level {
+            if depth > 0 && !shared.quiet {
+                if let Root::Append(base) = root {
+                    eprintln!("[*] scanning {base}");
+                }
+            }
+            let children = scan_root(shared, root).await;
+            if shared.recurse && depth < max_depth {
+                let mut guard = seen.lock().await;
+                for url in children {
+                    let base = ensure_slash(&url);
+                    if guard.insert(base.clone()) {
+                        next.push(Root::Append(base));
+                    }
+                }
+            }
+        }
+        if !shared.recurse {
+            break;
+        }
+        level = next;
+        depth += 1;
+    }
+}
+
+async fn scan_root(shared: &Arc<Shared>, root: &Root) -> Vec<String> {
+    let fingerprints = if shared.calibrate {
+        let root = root.clone();
+        Arc::new(
+            calibrate(&shared.client, &shared.target, |word| {
+                build_url(&root, word)
+            })
+            .await,
+        )
+    } else {
+        Arc::new(Fingerprints::empty())
+    };
+
+    let kids = Arc::new(Mutex::new(Vec::new()));
+    let candidates = shared.candidates.clone();
+    stream::iter(candidates.iter().cloned())
+        .for_each_concurrent(shared.threads, |word| {
+            let shared = shared.clone();
+            let root = root.clone();
+            let fingerprints = fingerprints.clone();
+            let kids = kids.clone();
+            async move {
+                shared.ratelimiter.wait().await;
+                let url = build_url(&root, &word);
+                let Ok(p) = probe(&shared.client, &shared.target, &url).await else {
+                    return;
+                };
+                if fingerprints.is_wildcard(&p) {
+                    return;
+                }
+                if shared
+                    .rules
+                    .accepts(p.status, p.length, p.words, p.lines, &p.body)
+                {
+                    shared.printer.record(&p);
+                    if shared.recurse && is_directory(&p, shared.follow) {
+                        kids.lock().await.push(p.url.clone());
+                    }
+                }
+            }
+        })
+        .await;
+
+    let mut guard = kids.lock().await;
+    guard.drain(..).collect()
+}
+
+fn is_directory(p: &Probe, follow: bool) -> bool {
+    if !follow && matches!(p.status, 301 | 302 | 307 | 308) {
+        if let Some(location) = &p.location {
+            if location.trim_end_matches(['?', '#']).ends_with('/') {
+                return true;
+            }
+        }
+    }
+    if (200..=299).contains(&p.status) {
+        if let Some(segment) = p.url.trim_end_matches('/').rsplit('/').next() {
+            if !segment.contains('.') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_url(root: &Root, word: &str) -> String {
+    match root {
+        Root::Template(template) => template.replace("FUZZ", word),
+        Root::Append(base) => format!("{base}{word}"),
+    }
+}
+
+fn ensure_slash(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    format!("{trimmed}/")
+}
+
+fn root_of(raw: &str) -> Result<Root> {
+    let normalized = if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    if normalized.contains("FUZZ") {
+        Ok(Root::Template(normalized))
+    } else {
+        Ok(Root::Append(ensure_slash(&normalized)))
+    }
+}
+
+fn build_client(cli: &Cli) -> Result<Client> {
+    let redirect = if cli.follow {
+        Policy::limited(10)
+    } else {
+        Policy::none()
+    };
+    let mut builder = Client::builder()
+        .user_agent(cli.agent.clone())
+        .timeout(Duration::from_secs(cli.timeout))
+        .redirect(redirect)
+        .pool_max_idle_per_host(cli.threads.max(1));
+    if cli.insecure {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().context("building http client")
+}
+
+fn build_target(cli: &Cli, keep_body: bool) -> Result<Target> {
+    let method = Method::from_bytes(cli.method.to_uppercase().as_bytes())
+        .map_err(|_| anyhow!("invalid http method: {}", cli.method))?;
+    let mut headers = Vec::new();
+    for raw in &cli.headers {
+        let (key, value) = raw
+            .split_once(':')
+            .ok_or_else(|| anyhow!("invalid header, expected 'Key: Value': {raw}"))?;
+        headers.push((key.trim().to_string(), value.trim().to_string()));
+    }
+    Ok(Target {
+        method,
+        headers,
+        cookie: cli.cookie.clone(),
+        data: cli.data.clone(),
+        retries: cli.retries,
+        keep_body,
+    })
+}
