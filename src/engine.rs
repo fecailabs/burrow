@@ -49,6 +49,11 @@ pub async fn run(cli: &Cli) -> Result<()> {
         bail!("wordlist is empty");
     }
 
+    let fuzz_elsewhere = cli.method.contains("FUZZ")
+        || cli.data.as_deref().is_some_and(|d| d.contains("FUZZ"))
+        || cli.cookie.as_deref().is_some_and(|c| c.contains("FUZZ"))
+        || cli.headers.iter().any(|h| h.contains("FUZZ"));
+
     let shared = Arc::new(Shared {
         client: build_client(cli)?,
         target: build_target(cli, rules.needs_body())?,
@@ -59,13 +64,13 @@ pub async fn run(cli: &Cli) -> Result<()> {
         threads: cli.threads.max(1),
         recurse: cli.recurse,
         follow: cli.follow,
-        calibrate: !cli.no_calibrate,
+        calibrate: !cli.no_calibrate && !fuzz_elsewhere,
         quiet: cli.quiet,
     });
 
     let seen = Mutex::new(HashSet::new());
     for raw in &targets {
-        let root = root_of(raw)?;
+        let root = root_of(raw, fuzz_elsewhere)?;
         if !cli.quiet {
             eprintln!(
                 "[*] fuzzing {} with {} candidates",
@@ -142,7 +147,7 @@ async fn scan_root(shared: &Arc<Shared>, root: &Root) -> Vec<String> {
             async move {
                 shared.ratelimiter.wait().await;
                 let url = build_url(&root, &word);
-                let Ok(p) = probe(&shared.client, &shared.target, &url).await else {
+                let Ok(p) = probe(&shared.client, &shared.target, &url, &word).await else {
                     return;
                 };
                 if fingerprints.is_wildcard(&p) {
@@ -195,13 +200,13 @@ fn ensure_slash(url: &str) -> String {
     format!("{trimmed}/")
 }
 
-fn root_of(raw: &str) -> Result<Root> {
+fn root_of(raw: &str, fuzz_elsewhere: bool) -> Result<Root> {
     let normalized = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_string()
     } else {
         format!("http://{raw}")
     };
-    if normalized.contains("FUZZ") {
+    if normalized.contains("FUZZ") || fuzz_elsewhere {
         Ok(Root::Template(normalized))
     } else {
         Ok(Root::Append(ensure_slash(&normalized)))
@@ -222,12 +227,21 @@ fn build_client(cli: &Cli) -> Result<Client> {
     if cli.insecure {
         builder = builder.danger_accept_invalid_certs(true);
     }
+    if let Some(proxy) = &cli.proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy).context("invalid proxy")?);
+    }
     builder.build().context("building http client")
 }
 
 fn build_target(cli: &Cli, keep_body: bool) -> Result<Target> {
-    let method = Method::from_bytes(cli.method.to_uppercase().as_bytes())
-        .map_err(|_| anyhow!("invalid http method: {}", cli.method))?;
+    let method = if cli.method.contains("FUZZ") {
+        cli.method.clone()
+    } else {
+        let upper = cli.method.to_uppercase();
+        Method::from_bytes(upper.as_bytes())
+            .map_err(|_| anyhow!("invalid http method: {}", cli.method))?;
+        upper
+    };
     let mut headers = Vec::new();
     for raw in &cli.headers {
         let (key, value) = raw

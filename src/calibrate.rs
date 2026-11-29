@@ -47,7 +47,7 @@ where
     for i in 0..3 {
         let word = format!("{}zzz{}", token(base.wrapping_add(i)), i);
         let url = build(&word);
-        if let Ok(p) = probe(client, target, &url).await {
+        if let Ok(p) = probe(client, target, &url, &word).await {
             marks.insert((p.status, p.length, p.words));
         }
     }

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use reqwest::{Client, Method};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -16,7 +16,7 @@ pub struct Probe {
 
 #[derive(Clone)]
 pub struct Target {
-    pub method: Method,
+    pub method: String,
     pub headers: Vec<(String, String)>,
     pub cookie: Option<String>,
     pub data: Option<String>,
@@ -24,10 +24,18 @@ pub struct Target {
     pub keep_body: bool,
 }
 
-pub async fn probe(client: &Client, target: &Target, url: &str) -> Result<Probe> {
+fn substitute(template: &str, word: &str) -> String {
+    if template.contains("FUZZ") {
+        template.replace("FUZZ", word)
+    } else {
+        template.to_string()
+    }
+}
+
+pub async fn probe(client: &Client, target: &Target, url: &str, word: &str) -> Result<Probe> {
     let mut attempt = 0;
     loop {
-        match send(client, target, url).await {
+        match send(client, target, url, word).await {
             Ok(p) => return Ok(p),
             Err(e) => {
                 if attempt >= target.retries {
@@ -40,16 +48,18 @@ pub async fn probe(client: &Client, target: &Target, url: &str) -> Result<Probe>
     }
 }
 
-async fn send(client: &Client, target: &Target, url: &str) -> Result<Probe> {
-    let mut req = client.request(target.method.clone(), url);
+async fn send(client: &Client, target: &Target, url: &str, word: &str) -> Result<Probe> {
+    let method = Method::from_bytes(substitute(&target.method, word).as_bytes())
+        .map_err(|_| anyhow!("invalid http method"))?;
+    let mut req = client.request(method, url);
     for (key, value) in &target.headers {
-        req = req.header(key, value);
+        req = req.header(substitute(key, word), substitute(value, word));
     }
     if let Some(cookie) = &target.cookie {
-        req = req.header(reqwest::header::COOKIE, cookie);
+        req = req.header(reqwest::header::COOKIE, substitute(cookie, word));
     }
     if let Some(body) = &target.data {
-        req = req.body(body.clone());
+        req = req.body(substitute(body, word));
     }
     let response = req.send().await?;
     let status = response.status().as_u16();
@@ -111,5 +121,20 @@ impl Ratelimiter {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::substitute;
+
+    #[test]
+    fn substitutes_only_when_present() {
+        assert_eq!(
+            substitute("user=admin&pass=FUZZ", "secret"),
+            "user=admin&pass=secret"
+        );
+        assert_eq!(substitute("Bearer FUZZ", "tok"), "Bearer tok");
+        assert_eq!(substitute("no placeholder", "x"), "no placeholder");
     }
 }

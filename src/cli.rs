@@ -90,6 +90,9 @@ pub struct Cli {
     #[arg(short = 'k', long = "insecure")]
     pub insecure: bool,
 
+    #[arg(long = "proxy", value_name = "URL")]
+    pub proxy: Option<String>,
+
     #[arg(long = "no-calibrate")]
     pub no_calibrate: bool,
 
