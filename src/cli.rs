@@ -102,6 +102,12 @@ pub struct Cli {
     #[arg(long = "json")]
     pub json: bool,
 
+    #[arg(long = "csv")]
+    pub csv: bool,
+
+    #[arg(long = "md", visible_alias = "markdown")]
+    pub markdown: bool,
+
     #[arg(long = "no-color")]
     pub no_color: bool,
 

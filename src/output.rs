@@ -7,6 +7,14 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    Human,
+    Json,
+    Csv,
+    Markdown,
+}
+
 #[derive(Serialize)]
 pub struct Record {
     pub url: String,
@@ -25,14 +33,14 @@ enum Sink {
 
 pub struct Printer {
     color: bool,
-    json: bool,
+    format: Format,
     sink: Sink,
     records: Mutex<Vec<Record>>,
     found: AtomicUsize,
 }
 
 impl Printer {
-    pub fn new(path: Option<&Path>, json: bool, color: bool) -> Result<Self> {
+    pub fn new(path: Option<&Path>, format: Format, color: bool) -> Result<Self> {
         let sink = match path {
             Some(p) => {
                 let file = File::create(p)
@@ -44,7 +52,7 @@ impl Printer {
         let color = color && matches!(sink, Sink::Stdout);
         Ok(Self {
             color,
-            json,
+            format,
             sink,
             records: Mutex::new(Vec::new()),
             found: AtomicUsize::new(0),
@@ -55,21 +63,7 @@ impl Printer {
         self.found.load(Ordering::Relaxed)
     }
 
-    pub fn record(&self, probe: &Probe) {
-        self.found.fetch_add(1, Ordering::Relaxed);
-        let record = Record {
-            url: probe.url.clone(),
-            status: probe.status,
-            length: probe.length,
-            words: probe.words,
-            lines: probe.lines,
-            redirect: probe.location.clone(),
-        };
-        if self.json {
-            self.records.lock().unwrap().push(record);
-            return;
-        }
-        let line = self.format(&record);
+    fn write_line(&self, line: &str) {
         match &self.sink {
             Sink::Stdout => {
                 let mut out = std::io::stdout().lock();
@@ -82,7 +76,25 @@ impl Printer {
         }
     }
 
-    fn format(&self, record: &Record) -> String {
+    pub fn record(&self, probe: &Probe) {
+        self.found.fetch_add(1, Ordering::Relaxed);
+        let record = Record {
+            url: probe.url.clone(),
+            status: probe.status,
+            length: probe.length,
+            words: probe.words,
+            lines: probe.lines,
+            redirect: probe.location.clone(),
+        };
+        if self.format == Format::Human {
+            let line = self.format_human(&record);
+            self.write_line(&line);
+        } else {
+            self.records.lock().unwrap().push(record);
+        }
+    }
+
+    fn format_human(&self, record: &Record) -> String {
         let status = if self.color {
             match record.status {
                 200..=299 => format!("\x1b[32m{}\x1b[0m", record.status),
@@ -115,21 +127,60 @@ impl Printer {
     }
 
     pub fn finish(&self) -> Result<()> {
-        if !self.json {
-            return Ok(());
-        }
-        let records = self.records.lock().unwrap();
-        let text = serde_json::to_string_pretty(&*records).context("encoding json")?;
-        match &self.sink {
-            Sink::Stdout => {
-                let mut out = std::io::stdout().lock();
-                writeln!(out, "{text}").context("writing json")?;
+        match self.format {
+            Format::Human => Ok(()),
+            Format::Json => {
+                let records = self.records.lock().unwrap();
+                let text = serde_json::to_string_pretty(&*records).context("encoding json")?;
+                self.write_line(&text);
+                Ok(())
             }
-            Sink::File(file) => {
-                let mut handle = file.lock().unwrap();
-                writeln!(handle, "{text}").context("writing json")?;
+            Format::Csv => {
+                self.write_line("status,length,words,lines,url,redirect");
+                let records = self.records.lock().unwrap();
+                for record in records.iter() {
+                    let line = format!(
+                        "{},{},{},{},{},{}",
+                        record.status,
+                        record.length,
+                        record.words,
+                        record.lines,
+                        csv_field(&record.url),
+                        csv_field(record.redirect.as_deref().unwrap_or("")),
+                    );
+                    self.write_line(&line);
+                }
+                Ok(())
+            }
+            Format::Markdown => {
+                self.write_line("| Status | Length | Words | Lines | URL |");
+                self.write_line("|--------|--------|-------|-------|-----|");
+                let records = self.records.lock().unwrap();
+                for record in records.iter() {
+                    let mut url = record.url.clone();
+                    if let Some(redirect) = &record.redirect {
+                        url.push_str(&format!(" → {redirect}"));
+                    }
+                    let line = format!(
+                        "| {} | {} | {} | {} | {} |",
+                        record.status,
+                        record.length,
+                        record.words,
+                        record.lines,
+                        url.replace('|', "\\|"),
+                    );
+                    self.write_line(&line);
+                }
+                Ok(())
             }
         }
-        Ok(())
+    }
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains(',') || value.contains('"') || value.contains('\n') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
     }
 }

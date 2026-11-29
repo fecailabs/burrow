@@ -1,6 +1,6 @@
 use crate::calibrate::{Fingerprints, calibrate};
 use crate::cli::Cli;
-use crate::output::Printer;
+use crate::output::{Format, Printer};
 use crate::request::{Probe, Ratelimiter, Target, probe};
 use crate::rules::Rules;
 use crate::wordlist;
@@ -39,7 +39,16 @@ pub async fn run(cli: &Cli) -> Result<()> {
     }
 
     let color = !cli.no_color && std::env::var_os("NO_COLOR").is_none();
-    let printer = Arc::new(Printer::new(cli.output.as_deref(), cli.json, color)?);
+    let format = if cli.json {
+        Format::Json
+    } else if cli.csv {
+        Format::Csv
+    } else if cli.markdown {
+        Format::Markdown
+    } else {
+        Format::Human
+    };
+    let printer = Arc::new(Printer::new(cli.output.as_deref(), format, color)?);
     let rules = Arc::new(Rules::from_cli(cli)?);
 
     let words = wordlist::load(cli.wordlist.as_deref())?;
