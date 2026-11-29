@@ -35,9 +35,14 @@ impl Fingerprints {
     }
 }
 
-pub async fn calibrate<F>(client: &Client, target: &Target, build: F) -> Fingerprints
+pub async fn calibrate<F>(
+    client: &Client,
+    target: &Target,
+    keywords: &[String],
+    build: F,
+) -> Fingerprints
 where
-    F: Fn(&str) -> String,
+    F: Fn(&[(String, String)]) -> String,
 {
     let base = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -46,8 +51,16 @@ where
     let mut marks = HashSet::new();
     for i in 0..3 {
         let word = format!("{}zzz{}", token(base.wrapping_add(i)), i);
-        let url = build(&word);
-        if let Ok(p) = probe(client, target, &url, &word).await {
+        let assignment: Vec<(String, String)> = if keywords.is_empty() {
+            vec![("FUZZ".to_string(), word.clone())]
+        } else {
+            keywords
+                .iter()
+                .map(|keyword| (keyword.clone(), word.clone()))
+                .collect()
+        };
+        let url = build(&assignment);
+        if let Ok(p) = probe(client, target, &url, &assignment).await {
             marks.insert((p.status, p.length, p.words));
         }
     }

@@ -24,18 +24,25 @@ pub struct Target {
     pub keep_body: bool,
 }
 
-fn substitute(template: &str, word: &str) -> String {
-    if template.contains("FUZZ") {
-        template.replace("FUZZ", word)
-    } else {
-        template.to_string()
+fn substitute(template: &str, assignment: &[(String, String)]) -> String {
+    let mut text = template.to_string();
+    for (keyword, word) in assignment {
+        if text.contains(keyword.as_str()) {
+            text = text.replace(keyword.as_str(), word);
+        }
     }
+    text
 }
 
-pub async fn probe(client: &Client, target: &Target, url: &str, word: &str) -> Result<Probe> {
+pub async fn probe(
+    client: &Client,
+    target: &Target,
+    url: &str,
+    assignment: &[(String, String)],
+) -> Result<Probe> {
     let mut attempt = 0;
     loop {
-        match send(client, target, url, word).await {
+        match send(client, target, url, assignment).await {
             Ok(p) => return Ok(p),
             Err(e) => {
                 if attempt >= target.retries {
@@ -48,18 +55,23 @@ pub async fn probe(client: &Client, target: &Target, url: &str, word: &str) -> R
     }
 }
 
-async fn send(client: &Client, target: &Target, url: &str, word: &str) -> Result<Probe> {
-    let method = Method::from_bytes(substitute(&target.method, word).as_bytes())
+async fn send(
+    client: &Client,
+    target: &Target,
+    url: &str,
+    assignment: &[(String, String)],
+) -> Result<Probe> {
+    let method = Method::from_bytes(substitute(&target.method, assignment).as_bytes())
         .map_err(|_| anyhow!("invalid http method"))?;
     let mut req = client.request(method, url);
     for (key, value) in &target.headers {
-        req = req.header(substitute(key, word), substitute(value, word));
+        req = req.header(substitute(key, assignment), substitute(value, assignment));
     }
     if let Some(cookie) = &target.cookie {
-        req = req.header(reqwest::header::COOKIE, substitute(cookie, word));
+        req = req.header(reqwest::header::COOKIE, substitute(cookie, assignment));
     }
     if let Some(body) = &target.data {
-        req = req.body(substitute(body, word));
+        req = req.body(substitute(body, assignment));
     }
     let response = req.send().await?;
     let status = response.status().as_u16();
@@ -130,11 +142,14 @@ mod tests {
 
     #[test]
     fn substitutes_only_when_present() {
+        let assignment = vec![
+            ("FUZZ".to_string(), "secret".to_string()),
+            ("FUZ2Z".to_string(), "two".to_string()),
+        ];
         assert_eq!(
-            substitute("user=admin&pass=FUZZ", "secret"),
-            "user=admin&pass=secret"
+            substitute("user=FUZ2Z&pass=FUZZ", &assignment),
+            "user=two&pass=secret"
         );
-        assert_eq!(substitute("Bearer FUZZ", "tok"), "Bearer tok");
-        assert_eq!(substitute("no placeholder", "x"), "no placeholder");
+        assert_eq!(substitute("no placeholder", &assignment), "no placeholder");
     }
 }

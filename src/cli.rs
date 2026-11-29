@@ -15,8 +15,11 @@ pub struct Cli {
     #[arg(short = 'u', long = "url", value_name = "URL")]
     pub url: Vec<String>,
 
-    #[arg(short = 'w', long = "wordlist", value_name = "FILE")]
-    pub wordlist: Option<PathBuf>,
+    #[arg(short = 'w', long = "wordlist", value_name = "FILE[:KEYWORD]")]
+    pub wordlist: Vec<String>,
+
+    #[arg(long = "mode", value_enum, default_value_t = crate::wordlist::Mode::Clusterbomb)]
+    pub mode: crate::wordlist::Mode,
 
     #[arg(short = 'x', long = "extensions", value_name = "LIST")]
     pub extensions: Option<String>,

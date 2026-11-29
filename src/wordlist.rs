@@ -1,7 +1,93 @@
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use std::path::Path;
 
 const BUILTIN: &str = include_str!("wordlist.txt");
+
+pub type Assignment = Vec<(String, String)>;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Mode {
+    Clusterbomb,
+    Pitchfork,
+}
+
+pub struct Binding {
+    pub keyword: String,
+    pub words: Vec<String>,
+}
+
+fn parse_spec(spec: &str) -> (String, String) {
+    if let Some(index) = spec.rfind(':') {
+        let path = &spec[..index];
+        let keyword = &spec[index + 1..];
+        if !path.is_empty()
+            && !keyword.is_empty()
+            && keyword.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return (path.to_string(), keyword.to_string());
+        }
+    }
+    (spec.to_string(), "FUZZ".to_string())
+}
+
+pub fn bindings(specs: &[String], extensions: &[String]) -> Result<Vec<Binding>> {
+    if specs.is_empty() {
+        let words = candidates(&load(None)?, extensions);
+        return Ok(vec![Binding {
+            keyword: "FUZZ".to_string(),
+            words,
+        }]);
+    }
+    let mut out = Vec::new();
+    for spec in specs {
+        let (path, keyword) = parse_spec(spec);
+        let mut words = load(Some(Path::new(&path)))?;
+        if keyword == "FUZZ" {
+            words = candidates(&words, extensions);
+        }
+        out.push(Binding { keyword, words });
+    }
+    Ok(out)
+}
+
+pub fn assignments(bindings: &[Binding], mode: Mode) -> Vec<Assignment> {
+    if bindings.len() == 1 {
+        return bindings[0]
+            .words
+            .iter()
+            .map(|word| vec![(bindings[0].keyword.clone(), word.clone())])
+            .collect();
+    }
+    match mode {
+        Mode::Pitchfork => {
+            let length = bindings.iter().map(|b| b.words.len()).min().unwrap_or(0);
+            (0..length)
+                .map(|index| {
+                    bindings
+                        .iter()
+                        .map(|b| (b.keyword.clone(), b.words[index].clone()))
+                        .collect()
+                })
+                .collect()
+        }
+        Mode::Clusterbomb => {
+            let mut combinations: Vec<Assignment> = vec![Vec::new()];
+            for binding in bindings {
+                let mut next = Vec::new();
+                for prefix in &combinations {
+                    for word in &binding.words {
+                        let mut entry = prefix.clone();
+                        entry.push((binding.keyword.clone(), word.clone()));
+                        next.push(entry);
+                    }
+                }
+                combinations = next;
+            }
+            combinations
+        }
+    }
+}
 
 pub fn load(path: Option<&Path>) -> Result<Vec<String>> {
     let raw = match path {
@@ -61,7 +147,36 @@ pub fn extensions(spec: &Option<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidates, extensions};
+    use super::{Binding, Mode, assignments, candidates, extensions, parse_spec};
+
+    #[test]
+    fn parses_wordlist_spec() {
+        assert_eq!(
+            parse_spec("list.txt:FUZZ"),
+            ("list.txt".into(), "FUZZ".into())
+        );
+        assert_eq!(parse_spec("list.txt"), ("list.txt".into(), "FUZZ".into()));
+        assert_eq!(
+            parse_spec("dir/list.txt:W1"),
+            ("dir/list.txt".into(), "W1".into())
+        );
+    }
+
+    #[test]
+    fn clusterbomb_is_cartesian() {
+        let bindings = vec![
+            Binding {
+                keyword: "FUZZ".into(),
+                words: vec!["a".into(), "b".into()],
+            },
+            Binding {
+                keyword: "FUZ2Z".into(),
+                words: vec!["1".into(), "2".into()],
+            },
+        ];
+        assert_eq!(assignments(&bindings, Mode::Clusterbomb).len(), 4);
+        assert_eq!(assignments(&bindings, Mode::Pitchfork).len(), 2);
+    }
 
     #[test]
     fn normalizes_extensions() {

@@ -3,7 +3,7 @@ use crate::cli::Cli;
 use crate::output::{Format, Printer};
 use crate::request::{Probe, Ratelimiter, Target, probe};
 use crate::rules::Rules;
-use crate::wordlist;
+use crate::wordlist::{self, Assignment};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::stream::{self, StreamExt};
 use reqwest::{Client, Method, redirect::Policy};
@@ -24,7 +24,8 @@ struct Shared {
     rules: Arc<Rules>,
     printer: Arc<Printer>,
     ratelimiter: Arc<Ratelimiter>,
-    candidates: Arc<Vec<String>>,
+    candidates: Arc<Vec<Assignment>>,
+    keywords: Vec<String>,
     threads: usize,
     recurse: bool,
     follow: bool,
@@ -51,9 +52,10 @@ pub async fn run(cli: &Cli) -> Result<()> {
     let printer = Arc::new(Printer::new(cli.output.as_deref(), format, color)?);
     let rules = Arc::new(Rules::from_cli(cli)?);
 
-    let words = wordlist::load(cli.wordlist.as_deref())?;
     let extensions = wordlist::extensions(&cli.extensions);
-    let candidates = Arc::new(wordlist::candidates(&words, &extensions));
+    let bindings = wordlist::bindings(&cli.wordlist, &extensions)?;
+    let keywords: Vec<String> = bindings.iter().map(|b| b.keyword.clone()).collect();
+    let candidates = Arc::new(wordlist::assignments(&bindings, cli.mode));
     if candidates.is_empty() {
         bail!("wordlist is empty");
     }
@@ -70,6 +72,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         printer: printer.clone(),
         ratelimiter: Arc::new(Ratelimiter::new(cli.rate)),
         candidates,
+        keywords,
         threads: cli.threads.max(1),
         recurse: cli.recurse,
         follow: cli.follow,
@@ -136,9 +139,12 @@ async fn scan_root(shared: &Arc<Shared>, root: &Root) -> Vec<String> {
     let fingerprints = if shared.calibrate {
         let root = root.clone();
         Arc::new(
-            calibrate(&shared.client, &shared.target, |word| {
-                build_url(&root, word)
-            })
+            calibrate(
+                &shared.client,
+                &shared.target,
+                &shared.keywords,
+                |assignment| build_url(&root, assignment),
+            )
             .await,
         )
     } else {
@@ -148,15 +154,15 @@ async fn scan_root(shared: &Arc<Shared>, root: &Root) -> Vec<String> {
     let kids = Arc::new(Mutex::new(Vec::new()));
     let candidates = shared.candidates.clone();
     stream::iter(candidates.iter().cloned())
-        .for_each_concurrent(shared.threads, |word| {
+        .for_each_concurrent(shared.threads, |assignment| {
             let shared = shared.clone();
             let root = root.clone();
             let fingerprints = fingerprints.clone();
             let kids = kids.clone();
             async move {
                 shared.ratelimiter.wait().await;
-                let url = build_url(&root, &word);
-                let Ok(p) = probe(&shared.client, &shared.target, &url, &word).await else {
+                let url = build_url(&root, &assignment);
+                let Ok(p) = probe(&shared.client, &shared.target, &url, &assignment).await else {
                     return;
                 };
                 if fingerprints.is_wildcard(&p) {
@@ -197,11 +203,28 @@ fn is_directory(p: &Probe, follow: bool) -> bool {
     false
 }
 
-fn build_url(root: &Root, word: &str) -> String {
+fn build_url(root: &Root, assignment: &[(String, String)]) -> String {
     match root {
-        Root::Template(template) => template.replace("FUZZ", word),
-        Root::Append(base) => format!("{base}{word}"),
+        Root::Template(template) => {
+            let mut url = template.clone();
+            for (keyword, word) in assignment {
+                if url.contains(keyword.as_str()) {
+                    url = url.replace(keyword.as_str(), word);
+                }
+            }
+            url
+        }
+        Root::Append(base) => format!("{base}{}", primary_word(assignment)),
     }
+}
+
+fn primary_word(assignment: &[(String, String)]) -> &str {
+    assignment
+        .iter()
+        .find(|(keyword, _)| keyword == "FUZZ")
+        .or_else(|| assignment.first())
+        .map(|(_, word)| word.as_str())
+        .unwrap_or("")
 }
 
 fn ensure_slash(url: &str) -> String {
