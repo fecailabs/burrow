@@ -60,18 +60,33 @@ Hide a noisy response by size, with a custom wordlist and rate limit:
 burrow https://example.com -w words.txt --filter-size 1234 --rate 200
 ```
 
-Fuzz a POST body and write results as JSON:
+Fuzz a POST body and write results as JSON (`FUZZ` is substituted in the URL, method,
+headers, cookie and body alike):
 
 ```bash
 burrow https://example.com/login -m POST -d 'user=admin&pass=FUZZ' -H 'Content-Type: application/x-www-form-urlencoded' --json -o hits.json
+```
+
+Use several wordlists with named keywords (clusterbomb tries every combination, pitchfork
+walks them in parallel):
+
+```bash
+burrow https://example.com/login -m POST -d 'user=FUZZ&pass=FUZ2Z' -w users.txt:FUZZ -w passwords.txt:FUZ2Z --mode clusterbomb
+```
+
+Route through an intercepting proxy and write a Markdown report:
+
+```bash
+burrow https://example.com --proxy http://127.0.0.1:8080 -k --md -o report.md
 ```
 
 ## Options
 
 | Option | Description |
 |--------|-------------|
-| `URL...`, `-u <URL>` | One or more targets; `FUZZ` marks the fuzz position, otherwise the word is appended as a path |
-| `-w <FILE>` | Custom wordlist (default: built-in) |
+| `URL...`, `-u <URL>` | One or more targets; `FUZZ` marks the fuzz position, otherwise the word is appended as a path. When `FUZZ` appears only in the method, headers, cookie or body, the URL is left fixed |
+| `-w <FILE[:KEYWORD]>` | Wordlist, repeatable; bind it to a keyword such as `FUZ2Z` (default keyword: `FUZZ`, default list: built-in) |
+| `--mode <MODE>` | Multi-wordlist strategy: `clusterbomb` (every combination) or `pitchfork` (parallel) |
 | `-x <LIST>` | Comma-separated extensions to append (e.g. `php,bak`) |
 | `-t <N>` | Concurrent requests (default: 40) |
 | `-m <METHOD>` | HTTP method (default: GET) |
@@ -92,9 +107,12 @@ burrow https://example.com/login -m POST -d 'user=admin&pass=FUZZ' -H 'Content-T
 | `--depth <N>` | Maximum recursion depth (default: 4) |
 | `-L`, `--follow` | Follow redirects |
 | `-k`, `--insecure` | Skip TLS certificate verification |
-| `--no-calibrate` | Disable wildcard auto-calibration |
+| `--proxy <URL>` | Route requests through an HTTP or SOCKS proxy |
+| `--no-calibrate` | Disable wildcard auto-calibration (also off automatically when fuzzing only the body/headers) |
 | `-o <FILE>` | Write output to a file |
 | `--json` | Write results as JSON |
+| `--csv` | Write results as CSV |
+| `--md` | Write results as a Markdown table |
 | `--no-color` | Disable coloured output |
 | `-q` | Suppress the banner and progress |
 
