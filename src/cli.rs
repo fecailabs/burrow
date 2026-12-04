@@ -84,6 +84,9 @@ pub struct Cli {
     #[arg(short = 'r', long = "recurse")]
     pub recurse: bool,
 
+    #[arg(long = "extract-links")]
+    pub extract_links: bool,
+
     #[arg(long = "depth", default_value_t = 4)]
     pub depth: usize,
 

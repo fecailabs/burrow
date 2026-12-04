@@ -1,5 +1,6 @@
 use crate::calibrate::{Fingerprints, calibrate};
 use crate::cli::Cli;
+use crate::links;
 use crate::output::{Format, Printer};
 use crate::request::{Probe, Ratelimiter, Target, probe};
 use crate::rules::Rules;
@@ -31,6 +32,8 @@ struct Shared {
     follow: bool,
     calibrate: bool,
     quiet: bool,
+    extract: bool,
+    links: Arc<Mutex<HashSet<String>>>,
 }
 
 pub async fn run(cli: &Cli) -> Result<()> {
@@ -67,7 +70,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
 
     let shared = Arc::new(Shared {
         client: build_client(cli)?,
-        target: build_target(cli, rules.needs_body())?,
+        target: build_target(cli, rules.needs_body() || cli.extract_links)?,
         rules,
         printer: printer.clone(),
         ratelimiter: Arc::new(Ratelimiter::new(cli.rate)),
@@ -78,6 +81,8 @@ pub async fn run(cli: &Cli) -> Result<()> {
         follow: cli.follow,
         calibrate: !cli.no_calibrate && !fuzz_elsewhere,
         quiet: cli.quiet,
+        extract: cli.extract_links,
+        links: Arc::new(Mutex::new(HashSet::new())),
     });
 
     let seen = Mutex::new(HashSet::new());
@@ -152,6 +157,7 @@ async fn scan_root(shared: &Arc<Shared>, root: &Root) -> Vec<String> {
     };
 
     let kids = Arc::new(Mutex::new(Vec::new()));
+    let discovered = Arc::new(Mutex::new(Vec::new()));
     let candidates = shared.candidates.clone();
     stream::iter(candidates.iter().cloned())
         .for_each_concurrent(shared.threads, |assignment| {
@@ -159,6 +165,7 @@ async fn scan_root(shared: &Arc<Shared>, root: &Root) -> Vec<String> {
             let root = root.clone();
             let fingerprints = fingerprints.clone();
             let kids = kids.clone();
+            let discovered = discovered.clone();
             async move {
                 shared.ratelimiter.wait().await;
                 let url = build_url(&root, &assignment);
@@ -176,10 +183,52 @@ async fn scan_root(shared: &Arc<Shared>, root: &Root) -> Vec<String> {
                     if shared.recurse && is_directory(&p, shared.follow) {
                         kids.lock().await.push(p.url.clone());
                     }
+                    if shared.extract {
+                        let found = links::extract(&p.body, &p.url);
+                        if !found.is_empty() {
+                            discovered.lock().await.extend(found);
+                        }
+                    }
                 }
             }
         })
         .await;
+
+    if shared.extract {
+        let pending: Vec<String> = {
+            let mut global = shared.links.lock().await;
+            let mut local = discovered.lock().await;
+            let mut out = Vec::new();
+            for url in local.drain(..) {
+                if global.insert(url.clone()) {
+                    out.push(url);
+                }
+            }
+            out
+        };
+        let kids = kids.clone();
+        stream::iter(pending)
+            .for_each_concurrent(shared.threads, |url| {
+                let shared = shared.clone();
+                let kids = kids.clone();
+                async move {
+                    shared.ratelimiter.wait().await;
+                    let Ok(p) = probe(&shared.client, &shared.target, &url, &[]).await else {
+                        return;
+                    };
+                    if shared
+                        .rules
+                        .accepts(p.status, p.length, p.words, p.lines, &p.body)
+                    {
+                        shared.printer.record(&p);
+                        if shared.recurse && is_directory(&p, shared.follow) {
+                            kids.lock().await.push(p.url.clone());
+                        }
+                    }
+                }
+            })
+            .await;
+    }
 
     let mut guard = kids.lock().await;
     guard.drain(..).collect()

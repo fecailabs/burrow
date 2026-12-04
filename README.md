@@ -104,6 +104,7 @@ burrow https://example.com --proxy http://127.0.0.1:8080 -k --md -o report.md
 | `--match-lines` / `--filter-lines <LIST>` | Response line count |
 | `--match-regex` / `--filter-regex <RE>` | Regex against the response body |
 | `-r`, `--recurse` | Recurse into discovered directories |
+| `--extract-links` | Parse href/src links and robots.txt rules from responses and scan same-origin paths |
 | `--depth <N>` | Maximum recursion depth (default: 4) |
 | `-L`, `--follow` | Follow redirects |
 | `-k`, `--insecure` | Skip TLS certificate verification |

@@ -2,6 +2,7 @@ mod banner;
 mod calibrate;
 mod cli;
 mod engine;
+mod links;
 mod output;
 mod request;
 mod rules;
